@@ -5,6 +5,7 @@ members = ["crates/rewind-core", "crates/rewind-cli"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 rewind-core = { path = "crates/rewind-core" }
