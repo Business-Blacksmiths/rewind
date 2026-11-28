@@ -1,0 +1,13 @@
+[package]
+name = "rewind-cli"
+description = "The `rewind` command"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rewind"
+path = "src/main.rs"
+
+[dependencies]
+rewind-core.workspace = true
+serde_json.workspace = true

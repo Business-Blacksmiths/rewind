@@ -1,0 +1,401 @@
+//! Rewind M0: run a command with `/bin/bash` in an unprivileged user+mount
+//! namespace, with an overlayfs over the project root, then diff, commit or
+//! roll back the upper layer (PRD R-TX-1..4, R-RS-1).
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("rewind M0 is Linux-only; on macOS use `just test` / `just dev` (Docker).");
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CStr, CString, OsString};
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    Create,
+    Modify,
+    Delete,
+    Chmod,
+}
+
+/// One difference between the transaction's view and the real tree.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct Change {
+    pub path: PathBuf,
+    pub op: Op,
+    /// Identifies the upper entry behind the change so one command's effects can be told from
+    /// earlier ones: its ctime, or for deletes its inode (overlayfs hard-links every whiteout to
+    /// one shared inode and cleans that up on each mount, so whiteout ctimes move constantly).
+    stamp: i64,
+}
+
+/// Stat fingerprint of a real-tree path, `[ino, size, mtime, ctime, mode]`; `None` = absent.
+type Fingerprint = Option<[i64; 5]>;
+
+/// The transaction over `root`. Its upper layer, overlay workdir and base fingerprints live in `dir`.
+pub struct Txn {
+    root: PathBuf,
+    dir: PathBuf,
+}
+
+impl Txn {
+    /// The (possibly empty) transaction for `root`, kept under `$REWIND_HOME` (default `~/.rewind`).
+    pub fn open(root: &Path) -> io::Result<Txn> {
+        let root = root.canonicalize()?;
+        let home = match std::env::var_os("REWIND_HOME") {
+            Some(h) => std::path::absolute(h)?,
+            None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
+                .join(".rewind"),
+        };
+        let key = root.to_string_lossy().replace('%', "%25").replace('/', "%2F");
+        Ok(Txn { dir: home.join("txn").join(key), root })
+    }
+
+    fn upper(&self) -> PathBuf {
+        self.dir.join("upper")
+    }
+
+    /// Run `command` via `bash -c` inside the transaction. Returns a `rewind.result/v1` value.
+    pub fn run(&self, command: &str) -> io::Result<Value> {
+        let (upper, work) = (self.upper(), self.dir.join("work"));
+        if !upper.exists() {
+            fs::create_dir_all(&upper)?;
+            // The overlay root takes its attributes from the upper dir, so match the real root.
+            fs::set_permissions(&upper, fs::metadata(&self.root)?.permissions())?;
+        }
+        fs::create_dir_all(&work)?;
+        // ponytail: rescans the whole upper layer twice per command; track incrementally for the PRD §8 overhead targets.
+        let before: HashSet<Change> = self.changes()?.into_iter().collect();
+        let start = Instant::now();
+        let out = sandbox(&self.root, &upper, &work, command)?.output().map_err(|e| {
+            io::Error::new(e.kind(), format!("sandbox setup failed: {e} (needs unprivileged user namespaces + overlayfs)"))
+        })?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let after = self.changes()?;
+        self.record_base(&after)?;
+
+        let files: Vec<Value> = after
+            .iter()
+            .filter(|c| !before.contains(c))
+            .map(|c| {
+                let mut f = json!({"path": c.path.to_string_lossy(), "op": format!("{:?}", c.op).to_lowercase()});
+                if c.op != Op::Delete
+                    && let Ok(m) = fs::symlink_metadata(upper.join(&c.path))
+                    && m.is_file()
+                {
+                    f["bytes"] = m.len().into();
+                }
+                f
+            })
+            .collect();
+        // ponytail: no token-budget truncation yet (R-RS-2, M1).
+        let stream = |b: &[u8]| json!({"text": String::from_utf8_lossy(b), "truncated": false, "bytes": b.len()});
+        let status = out.status;
+        Ok(json!({
+            "id": format!("cmd_{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()),
+            "command": command,
+            "exit_code": status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+            "duration_ms": duration_ms,
+            "stdout": stream(&out.stdout),
+            "stderr": stream(&out.stderr),
+            "effects": {"files": files, "processes": [], "network": [], "irreversible": []},
+        }))
+    }
+
+    /// Every pending change, parents before children; deleted subtrees are listed children first.
+    pub fn changes(&self) -> io::Result<Vec<Change>> {
+        let mut out = Vec::new();
+        if self.upper().exists() {
+            self.walk(Path::new(""), &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Compare upper dir `rel` with the real tree at the same path.
+    fn walk(&self, rel: &Path, out: &mut Vec<Change>) -> io::Result<()> {
+        let up = self.upper().join(rel);
+        let names = sorted_names(&up)?;
+        if is_opaque(&up) {
+            // An opaque dir hides everything below it in the real tree that it doesn't itself contain.
+            let stamp = fs::symlink_metadata(&up)?.ino() as i64;
+            for name in sorted_names(&self.root.join(rel)).unwrap_or_default() {
+                if !names.contains(&name) {
+                    self.delete_tree(rel.join(name), stamp, out)?;
+                }
+            }
+        }
+        for name in names {
+            let p = rel.join(&name);
+            let u = fs::symlink_metadata(up.join(&name))?;
+            let real = fs::symlink_metadata(self.root.join(&p)).ok();
+            let (ft, stamp, ino) = (u.file_type(), ctime(&u), u.ino() as i64);
+            if ft.is_char_device() && u.rdev() == 0 {
+                // Whiteout.
+                if real.is_some() {
+                    self.delete_tree(p, ino, out)?;
+                }
+                continue;
+            }
+            // ponytail: fifos, sockets and devices created in a transaction are ignored.
+            if !(ft.is_file() || ft.is_dir() || ft.is_symlink()) {
+                continue;
+            }
+            match real {
+                Some(r) if r.file_type() == ft => {
+                    let same_content = ft.is_dir()
+                        || if ft.is_symlink() {
+                            fs::read_link(up.join(&name))? == fs::read_link(self.root.join(&p))?
+                        } else {
+                            u.len() == r.len() && fs::read(up.join(&name))? == fs::read(self.root.join(&p))?
+                        };
+                    let op = if !same_content {
+                        Some(Op::Modify)
+                    } else if u.mode() != r.mode() {
+                        Some(Op::Chmod)
+                    } else {
+                        None
+                    };
+                    if let Some(op) = op {
+                        out.push(Change { path: p.clone(), op, stamp });
+                    }
+                }
+                real => {
+                    if real.is_some() {
+                        self.delete_tree(p.clone(), ino, out)?; // type changed
+                    }
+                    out.push(Change { path: p.clone(), op: Op::Create, stamp });
+                }
+            }
+            if ft.is_dir() {
+                self.walk(&p, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete `p` (relative) and everything under it in the real tree, children first.
+    fn delete_tree(&self, p: PathBuf, stamp: i64, out: &mut Vec<Change>) -> io::Result<()> {
+        let real = self.root.join(&p);
+        if fs::symlink_metadata(&real)?.is_dir() {
+            for name in sorted_names(&real)? {
+                self.delete_tree(p.join(name), stamp, out)?;
+            }
+        }
+        out.push(Change { path: p, op: Op::Delete, stamp });
+        Ok(())
+    }
+
+    fn base_path(&self) -> PathBuf {
+        self.dir.join("base.json")
+    }
+
+    fn load_base(&self) -> io::Result<BTreeMap<String, Fingerprint>> {
+        match fs::read(self.base_path()) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Remember what the real tree looked like the first time the transaction touched each path.
+    fn record_base(&self, changes: &[Change]) -> io::Result<()> {
+        // ponytail: fingerprints are taken after the command, so an external edit made *during*
+        // the first command touching a path goes unnoticed; snapshot before the run to close it.
+        let mut base = self.load_base()?;
+        for c in changes {
+            base.entry(c.path.to_string_lossy().into_owned())
+                .or_insert_with(|| fingerprint(&self.root.join(&c.path)));
+        }
+        fs::write(self.base_path(), serde_json::to_vec(&base)?)
+    }
+
+    /// Print each change (`A`/`M`/`D`, `/` for dirs, `-> target` for symlinks, mode changes),
+    /// followed by a unified diff from diff(1) for regular files.
+    pub fn diff(&self) -> io::Result<()> {
+        for c in self.changes()? {
+            let old = (c.op != Op::Create).then(|| self.root.join(&c.path));
+            let new = (c.op != Op::Delete).then(|| self.upper().join(&c.path));
+            let meta = |p: &Option<PathBuf>| p.as_ref().map(fs::symlink_metadata).transpose();
+            let (om, nm) = (meta(&old)?, meta(&new)?);
+            let (shown, m) = match (&new, &nm) {
+                (Some(p), Some(m)) => (p, m),
+                _ => (old.as_ref().unwrap(), om.as_ref().unwrap()),
+            };
+            let tag = match c.op {
+                Op::Create => 'A',
+                Op::Delete => 'D',
+                Op::Modify | Op::Chmod => 'M',
+            };
+            let mut line = format!("{tag} {}", c.path.display());
+            if m.is_dir() {
+                line.push('/');
+            }
+            if m.is_symlink() {
+                line += &format!(" -> {}", fs::read_link(shown)?.display());
+            }
+            if let (Some(o), Some(n)) = (&om, &nm)
+                && o.mode() != n.mode()
+            {
+                line += &format!(" (mode {:o} -> {:o})", o.mode() & 0o7777, n.mode() & 0o7777);
+            }
+            println!("{line}");
+
+            let is_file = |m: &Option<Metadata>| m.as_ref().is_none_or(Metadata::is_file);
+            if c.op != Op::Chmod && is_file(&om) && is_file(&nm) {
+                let null = Path::new("/dev/null");
+                let label = |side: &str, p: &Option<PathBuf>| match p {
+                    Some(_) => format!("{side}/{}", c.path.display()),
+                    None => null.display().to_string(),
+                };
+                Command::new("diff")
+                    .args(["-u", "--label", &label("a", &old), "--label", &label("b", &new)])
+                    .arg(old.as_deref().unwrap_or(null))
+                    .arg(new.as_deref().unwrap_or(null))
+                    .status()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the transaction to the real tree and discard it. If any changed path was also
+    /// changed in the real tree since the transaction first touched it, nothing is applied and
+    /// those paths are returned.
+    pub fn commit(&self) -> io::Result<Vec<PathBuf>> {
+        let changes = self.changes()?;
+        let base = self.load_base()?;
+        let mut conflicts: Vec<PathBuf> = changes
+            .iter()
+            .filter(|c| base.get(&*c.path.to_string_lossy()) != Some(&fingerprint(&self.root.join(&c.path))))
+            .map(|c| c.path.clone())
+            .collect();
+        conflicts.dedup();
+        if !conflicts.is_empty() {
+            return Ok(conflicts);
+        }
+
+        // ponytail: atomic per file, not per commit; a crash mid-way leaves a partial apply.
+        // Journal first, then apply (PRD §8) when this graduates from the spike.
+        for c in changes.iter().filter(|c| c.op == Op::Delete) {
+            let p = self.root.join(&c.path);
+            if fs::symlink_metadata(&p)?.is_dir() {
+                fs::remove_dir(&p)?;
+            } else {
+                fs::remove_file(&p)?;
+            }
+        }
+        for c in changes.iter().filter(|c| matches!(c.op, Op::Create | Op::Modify)) {
+            let (src, dst) = (self.upper().join(&c.path), self.root.join(&c.path));
+            let ft = fs::symlink_metadata(&src)?.file_type();
+            if ft.is_dir() {
+                fs::create_dir(&dst)?;
+                continue;
+            }
+            let mut tmp_name = OsString::from(".");
+            tmp_name.push(c.path.file_name().unwrap());
+            tmp_name.push(".rewind-tmp");
+            let tmp = dst.with_file_name(tmp_name);
+            let _ = fs::remove_file(&tmp);
+            if ft.is_symlink() {
+                symlink(fs::read_link(&src)?, &tmp)?;
+            } else {
+                fs::copy(&src, &tmp)?;
+            }
+            fs::rename(&tmp, &dst)?;
+        }
+        // Modes last, deepest first, so a read-only dir doesn't block writes into it.
+        for c in changes.iter().rev().filter(|c| matches!(c.op, Op::Create | Op::Chmod)) {
+            let m = fs::symlink_metadata(self.upper().join(&c.path))?;
+            if !m.is_symlink() {
+                fs::set_permissions(self.root.join(&c.path), m.permissions())?;
+            }
+        }
+        self.rollback()?;
+        Ok(vec![])
+    }
+
+    /// Discard the transaction.
+    pub fn rollback(&self) -> io::Result<()> {
+        // overlayfs leaves work/work at mode 000; make it listable so it can be removed.
+        let _ = fs::set_permissions(self.dir.join("work/work"), fs::Permissions::from_mode(0o700));
+        match fs::remove_dir_all(&self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+}
+
+fn ctime(m: &Metadata) -> i64 {
+    m.ctime() * 1_000_000_000 + m.ctime_nsec()
+}
+
+fn fingerprint(p: &Path) -> Fingerprint {
+    let m = fs::symlink_metadata(p).ok()?;
+    Some([m.ino() as i64, m.size() as i64, m.mtime() * 1_000_000_000 + m.mtime_nsec(), ctime(&m), m.mode() as i64])
+}
+
+fn sorted_names(dir: &Path) -> io::Result<Vec<OsString>> {
+    let mut v = fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
+    v.sort();
+    Ok(v)
+}
+
+fn is_opaque(dir: &Path) -> bool {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else { return false };
+    let mut v = [0u8; 1];
+    let n = unsafe { libc::lgetxattr(path.as_ptr(), c"user.overlay.opaque".as_ptr(), v.as_mut_ptr().cast(), 1) };
+    n == 1 && v[0] == b'y'
+}
+
+/// `bash -c command` in a new user+mount namespace where `root` is overlaid with `upper`.
+fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str) -> io::Result<Command> {
+    let paths = [root, upper, work].map(|p| p.as_os_str().as_bytes());
+    if paths.iter().any(|p| p.iter().any(|b| b",:\\".contains(b))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "paths containing ',', ':' or '\\' are not supported"));
+    }
+    let opts = CString::new(
+        [b"lowerdir=", paths[0], b",upperdir=", paths[1], b",workdir=", paths[2], b",userxattr"].concat(),
+    )?;
+    let target = CString::new(paths[0])?;
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (uid_map, gid_map) = (format!("{uid} {uid} 1"), format!("{gid} {gid} 1"));
+
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("-c").arg(command).current_dir(root);
+    // Runs in the forked child just before exec: syscalls on pre-built buffers only, no allocation.
+    unsafe {
+        cmd.pre_exec(move || {
+            cvt(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS))?;
+            write_proc(c"/proc/self/setgroups", b"deny")?;
+            write_proc(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            write_proc(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            cvt(libc::mount(ptr::null(), c"/".as_ptr(), ptr::null(), libc::MS_REC | libc::MS_PRIVATE, ptr::null()))?;
+            cvt(libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), 0, opts.as_ptr().cast()))?;
+            // Re-enter the cwd so it resolves to the overlay rather than the directory beneath it.
+            cvt(libc::chdir(target.as_ptr()))
+        });
+    }
+    Ok(cmd)
+}
+
+fn cvt(r: libc::c_int) -> io::Result<()> {
+    if r == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn write_proc(path: &CStr, data: &[u8]) -> io::Result<()> {
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        cvt(fd)?;
+        let n = libc::write(fd, data.as_ptr().cast(), data.len());
+        let err = io::Error::last_os_error();
+        libc::close(fd);
+        if n == data.len() as isize { Ok(()) } else { Err(err) }
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "rewind-core"
+description = "Sandbox and transactions for Rewind"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
