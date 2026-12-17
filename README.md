@@ -22,7 +22,7 @@ sockets. Some writes outside the project still get through: see [M0 limitations]
 `--allow-write <path>` (repeatable) lets the command write beneath `path`. Outside the project, those
 writes go straight to the real filesystem, so they can't be rolled back, and the result lists them in
 `effects.irreversible`. Inside the project they stay in the overlay like any other write. Paths that
-hold rewind's own state (`$REWIND_HOME`, default `~/.rewind`) are refused, so `--allow-write ~` only
+hold rewind's state (`$REWIND_HOME`, default `~/.rewind`), or lie inside it, are refused, so `--allow-write ~` only
 works with `REWIND_HOME` somewhere else.
 
 | Command | Does |

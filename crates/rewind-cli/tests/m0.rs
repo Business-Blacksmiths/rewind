@@ -213,15 +213,15 @@ fn writes_outside_the_project_are_denied_unless_allowed() {
 }
 
 #[test]
-fn allow_write_refuses_the_transactions_own_state() {
+fn allow_write_refuses_rewinds_own_state() {
     let env = setup("state");
-    fs::create_dir_all(env.state.join("txn")).unwrap();
+    fs::create_dir_all(env.state.join("txn/other-project")).unwrap();
     let link = env.state.with_file_name("state-link");
     symlink(&env.state, &link).unwrap();
     for (rewind_home, allow) in [
         (None, env.home.clone()),                  // ~ holds the default state dir, ~/.rewind
         (Some(&link), env.state.clone()),          // the state dir, reached through a symlink
-        (Some(&env.state), env.state.join("txn")), // inside it
+        (Some(&env.state), env.state.join("txn/other-project")), // inside it, another project's
     ] {
         let mut cmd = env.command(REWIND);
         match rewind_home {
@@ -277,7 +277,10 @@ fn malformed_run_flags_are_usage_errors() {
     ] {
         assert_eq!(env.rewind(args).status.code(), Some(2), "{args:?}");
     }
-    assert!(!env.state.join("txn").exists(), "nothing ran");
+    for args in [&["diff"][..], &["rollback"]] {
+        assert_eq!(env.rewind(args).status.code(), Some(0), "{args:?}");
+    }
+    assert!(!env.state.exists(), "only `run` creates REWIND_HOME");
 }
 
 /// The kernel's Landlock ABI. Some checks need a newer one than rewind requires.

@@ -42,9 +42,11 @@ pub struct Change {
 /// Stat fingerprint of a real-tree path, `[ino, size, mtime, ctime, mode]`; `None` = absent.
 type Fingerprint = Option<[i64; 5]>;
 
-/// The transaction over `root`. Its upper layer, overlay workdir and base fingerprints live in `dir`.
+/// The transaction over `root`. Its upper layer, overlay workdir and base fingerprints live in `dir`,
+/// under `home`, which holds every project's transactions.
 pub struct Txn {
     root: PathBuf,
+    home: PathBuf,
     dir: PathBuf,
 }
 
@@ -53,15 +55,12 @@ impl Txn {
     pub fn open(root: &Path) -> io::Result<Txn> {
         let root = root.canonicalize()?;
         let home = match std::env::var_os("REWIND_HOME") {
-            Some(h) => PathBuf::from(h),
+            Some(h) => std::path::absolute(h)?,
             None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
                 .join(".rewind"),
         };
-        // Canonical, so `run` can tell allow rules that cover it even when HOME is behind a symlink.
-        fs::create_dir_all(&home)?;
-        let home = home.canonicalize()?;
         let key = root.to_string_lossy().replace('%', "%25").replace('/', "%2F");
-        Ok(Txn { dir: home.join("txn").join(key), root })
+        Ok(Txn { dir: home.join("txn").join(key), home, root })
     }
 
     fn upper(&self) -> PathBuf {
@@ -72,13 +71,16 @@ impl Txn {
     /// Landlock denies writes outside the root, except beneath `allow_write`, where they hit the
     /// real filesystem and are reported as `irreversible`. `landlock: false` allows writes anywhere.
     pub fn run(&self, command: &str, allow_write: &[PathBuf], landlock: bool) -> io::Result<Value> {
+        // Canonical, so allow rules that cover it are caught even when HOME is behind a symlink.
+        fs::create_dir_all(&self.home)?;
+        let home = self.home.canonicalize()?;
         let allow_write = allow_write
             .iter()
             .map(|p| {
                 let err = |why: String| io::Error::other(format!("can't allow writes to {}: {why}", p.display()));
                 let c = p.canonicalize().map_err(|e| err(e.to_string()))?;
-                if self.dir.starts_with(&c) || c.starts_with(&self.dir) {
-                    return Err(err(format!("the transaction keeps its own state in {}", self.dir.display())));
+                if home.starts_with(&c) || c.starts_with(&home) {
+                    return Err(err(format!("rewind keeps its own state in {}", home.display())));
                 }
                 Ok(c)
             })
