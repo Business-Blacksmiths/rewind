@@ -27,7 +27,7 @@ fn try_main(args: &[&str]) -> io::Result<i32> {
             let (mut rest, mut allow_write, mut landlock) = (rest, vec![], true);
             loop {
                 match rest {
-                    ["--allow-write", path, tail @ ..] => {
+                    ["--allow-write", path, tail @ ..] if !path.starts_with('-') => {
                         allow_write.push(PathBuf::from(path));
                         rest = tail;
                     }
@@ -35,11 +35,16 @@ fn try_main(args: &[&str]) -> io::Result<i32> {
                         landlock = false;
                         rest = tail;
                     }
+                    ["--", tail @ ..] => {
+                        rest = tail;
+                        break;
+                    }
+                    // A misspelled flag must not end up in the command.
+                    [flag, ..] if flag.starts_with('-') => return usage(),
                     _ => break,
                 }
             }
-            let cmd = rest.strip_prefix(&["--"]).unwrap_or(rest);
-            if cmd.is_empty() {
+            if rest.is_empty() {
                 return usage();
             }
             if !landlock {
@@ -48,7 +53,7 @@ fn try_main(args: &[&str]) -> io::Result<i32> {
                      and those writes can't be rolled back."
                 );
             }
-            let result = txn.run(&cmd.join(" "), &allow_write, landlock)?;
+            let result = txn.run(&rest.join(" "), &allow_write, landlock)?;
             print(&result);
             Ok(result["exit_code"].as_i64().unwrap_or(1) as i32)
         }

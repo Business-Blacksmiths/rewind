@@ -266,6 +266,20 @@ fn command_cannot_reach_out_through_the_terminal_inherited_fds_sockets_or_signal
     }
 }
 
+#[test]
+fn malformed_run_flags_are_usage_errors() {
+    let env = setup("flags");
+    for args in [
+        &["run", "--allow-write=/tmp", "--", "true"][..],
+        &["run", "--no-landlok", "--", "true"],
+        &["run", "--allow-write", "--", "true"],
+        &["run", "--allow-write"],
+    ] {
+        assert_eq!(env.rewind(args).status.code(), Some(2), "{args:?}");
+    }
+    assert!(!env.state.join("txn").exists(), "nothing ran");
+}
+
 /// The kernel's Landlock ABI. Some checks need a newer one than rewind requires.
 fn landlock_abi() -> i64 {
     unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) }
