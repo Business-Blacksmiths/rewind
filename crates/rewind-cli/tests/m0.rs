@@ -3,8 +3,10 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -230,4 +232,41 @@ fn allow_write_refuses_the_transactions_own_state() {
         assert_eq!(out.status.code(), Some(125), "{allow:?} with REWIND_HOME={rewind_home:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("own state"), "{out:?}");
     }
+}
+
+#[test]
+fn command_cannot_reach_out_through_the_terminal_inherited_fds_sockets_or_signals() {
+    let env = setup("escape");
+    // A session of its own, so no controlling terminal to push keystrokes into with TIOCSTI.
+    let r = env.run("read -r _ _ _ _ _ sid _ < /proc/self/stat && test $sid = $$");
+    assert_eq!(r["exit_code"], 0, "{r}");
+
+    // A file the caller opened was opened before Landlock, so it must not reach the command.
+    let out = env.command("bash").args(["-c", r#"exec 3>>~/leak && "$0" run -- 'echo leaked >&3'"#, REWIND]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(fs::read_to_string(env.home.join("leak")).unwrap(), "");
+
+    let abi = landlock_abi();
+    if abi >= 5 {
+        let r = env.run(r#"perl -e 'open(F, "<", "/dev/null") or die; my $t = "\0" x 64; ioctl(F, 0x5401, $t); print "$!"'"#);
+        assert_eq!(r["stdout"]["text"], "Permission denied", "device ioctls are denied: {r}");
+    }
+    if abi >= 6 {
+        let r = env.run("kill -0 $PPID");
+        assert_ne!(r["exit_code"], 0, "rewind can't be signalled: {r}");
+        let name = format!("rewind-test-{}", std::process::id());
+        let _daemon = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+        let connect = format!(
+            r#"perl -MSocket -e 'socket(S, AF_UNIX, SOCK_STREAM, 0) or die; connect(S, pack_sockaddr_un("\0{name}")) or print "$!"'"#
+        );
+        let r = env.run(&connect);
+        assert_eq!(r["stdout"]["text"], "Operation not permitted", "abstract sockets outside are out of reach: {r}");
+        let r = env.run_with(&["--no-landlock"], &connect);
+        assert_eq!(r["stdout"]["text"], "", "the daemon is reachable without Landlock: {r}");
+    }
+}
+
+/// The kernel's Landlock ABI. Some checks need a newer one than rewind requires.
+fn landlock_abi() -> i64 {
+    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1) }
 }

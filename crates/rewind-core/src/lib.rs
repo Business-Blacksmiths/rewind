@@ -414,10 +414,22 @@ fn is_opaque(dir: &Path) -> bool {
     n == 1 && v[0] == b'y'
 }
 
-// Landlock filesystem access rights (linux/landlock.h).
+// Landlock (linux/landlock.h).
 const LL_WRITE_FILE: u64 = 1 << 1;
-const LL_REFER: u64 = 1 << 13; // ABI 2
-const LL_TRUNCATE: u64 = 1 << 14; // ABI 3
+const LL_TRUNCATE: u64 = 1 << 14;
+/// Every write right: WRITE_FILE, REMOVE_*, MAKE_* (ABI 1), REFER (ABI 2) and TRUNCATE (ABI 3).
+const LL_WRITE: u64 = 0x7ff2;
+const LL_IOCTL_DEV: u64 = 1 << 15; // ABI 5
+/// Abstract Unix sockets and signals: no reaching processes outside the sandbox (ABI 6).
+const LL_SCOPE_ALL: u64 = 0b11;
+
+/// `struct landlock_ruleset_attr`.
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
 
 /// `struct landlock_path_beneath_attr`.
 #[repr(C, packed)]
@@ -434,48 +446,47 @@ fn add_rule(ruleset: RawFd, access: u64, parent_fd: RawFd) -> io::Result<()> {
 }
 
 /// A Landlock ruleset that handles every write right and allows writes to `/dev/null` and beneath
-/// each of `allow_write`. Returns it with the rights to grant on the overlaid root, which only the
-/// sandbox can open. Reads and exec aren't handled: no policy restricts them yet (RED-72).
-fn write_ruleset(allow_write: &[PathBuf]) -> io::Result<(OwnedFd, u64)> {
-    let unavailable = || {
-        io::Error::other(format!(
-            "Landlock is unavailable ({}), so writes outside the project can't be denied. It needs Linux 5.13+ \
-             with Landlock enabled. Pass --no-landlock to run without it, unprotected",
-            io::Error::last_os_error()
-        ))
-    };
+/// each of `allow_write`; the sandbox adds the overlaid root, which only it can open. It also denies
+/// device ioctls and, scoped, reaching processes outside. Reads and exec aren't handled: no policy
+/// restricts them yet (RED-72). Needs ABI 3 (Linux 6.2): before that, truncate(2) gets through.
+fn write_ruleset(allow_write: &[PathBuf]) -> io::Result<OwnedFd> {
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     let abi = unsafe {
-        libc::syscall(libc::SYS_landlock_create_ruleset, ptr::null::<u64>(), 0, LANDLOCK_CREATE_RULESET_VERSION)
+        libc::syscall(libc::SYS_landlock_create_ruleset, ptr::null::<u8>(), 0, LANDLOCK_CREATE_RULESET_VERSION)
     };
-    if abi < 1 {
-        return Err(unavailable());
+    if abi < 3 {
+        let why = if abi < 1 {
+            format!("Landlock is unavailable ({})", io::Error::last_os_error())
+        } else {
+            format!("this kernel's Landlock (ABI {abi}, before Linux 6.2) can't deny truncate(2)")
+        };
+        return Err(io::Error::other(format!(
+            "{why}, so writes outside the project can't be denied. Rewind needs Linux 6.2+ with Landlock \
+             enabled. Pass --no-landlock to run without it, unprotected"
+        )));
     }
-    // WRITE_FILE, REMOVE_DIR, REMOVE_FILE and MAKE_* are ABI 1.
-    let handled = 0x1ff2 | if abi >= 2 { LL_REFER } else { 0 } | if abi >= 3 { LL_TRUNCATE } else { 0 };
-    let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &handled, size_of::<u64>(), 0) };
+    let attr = RulesetAttr {
+        handled_access_fs: LL_WRITE | if abi >= 5 { LL_IOCTL_DEV } else { 0 },
+        handled_access_net: 0, // network is the egress proxy's job (RED-92)
+        scoped: if abi >= 6 { LL_SCOPE_ALL } else { 0 },
+    };
+    let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &attr, size_of::<RulesetAttr>(), 0) };
     if fd < 0 {
-        return Err(unavailable());
+        return Err(io::Error::last_os_error());
     }
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
     for p in [Path::new("/dev/null")].into_iter().chain(allow_write.iter().map(PathBuf::as_path)) {
         let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(p)?;
         // A file only takes file rights.
-        let access = if f.metadata()?.is_dir() { handled } else { handled & (LL_WRITE_FILE | LL_TRUNCATE) };
+        let access = if f.metadata()?.is_dir() { LL_WRITE } else { LL_WRITE_FILE | LL_TRUNCATE };
         add_rule(ruleset.as_raw_fd(), access, f.as_raw_fd())?;
     }
-    Ok((ruleset, handled))
+    Ok(ruleset)
 }
 
-/// `bash -c command` in a new user+mount namespace where `root` is overlaid with `upper`, confined
-/// by `landlock` (a ruleset from [`write_ruleset`] and the rights to grant on the root) if given.
-fn sandbox(
-    root: &Path,
-    upper: &Path,
-    work: &Path,
-    command: &str,
-    landlock: Option<(OwnedFd, u64)>,
-) -> io::Result<Command> {
+/// `bash -c command` in a new user+mount namespace and session where `root` is overlaid with
+/// `upper`, confined by the `landlock` ruleset from [`write_ruleset`] if given.
+fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str, landlock: Option<OwnedFd>) -> io::Result<Command> {
     let paths = [root, upper, work].map(|p| p.as_os_str().as_bytes());
     if paths.iter().any(|p| p.iter().any(|b| b",:\\".contains(b))) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "paths containing ',', ':' or '\\' are not supported"));
@@ -500,18 +511,23 @@ fn sandbox(
             cvt(libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), 0, opts.as_ptr().cast()))?;
             // Re-enter the cwd so it resolves to the overlay rather than the directory beneath it.
             cvt(libc::chdir(target.as_ptr()))?;
-            if let Some((ruleset, access)) = &landlock {
+            // Its own session has no controlling terminal, so it can't push keystrokes into the caller's
+            // with TIOCSTI. Fds inherited from the caller were opened before Landlock and would stay writable.
+            cvt(libc::setsid())?;
+            cvt(libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) as _)?;
+            let z: libc::c_ulong = 0;
+            if let Some(ruleset) = &landlock {
                 // Rules on the real tree don't carry over to the overlay, so allow the overlay itself.
                 let fd = libc::open(target.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
                 cvt(fd)?;
-                let added = add_rule(ruleset.as_raw_fd(), *access, fd);
+                let added = add_rule(ruleset.as_raw_fd(), LL_WRITE, fd);
                 libc::close(fd);
                 added?;
-                let z: libc::c_ulong = 0;
                 cvt(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, z, z, z))?;
                 cvt(libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) as _)?;
             }
-            Ok(())
+            // Ctrl-C in the caller's terminal no longer reaches the command, so it dies with rewind instead.
+            cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, z, z, z))
         });
     }
     Ok(cmd)
