@@ -67,3 +67,5 @@ On a Linux host you can also run `cargo test` directly. This needs kernel ≥ 5.
 - Conflict detection fingerprints a path after the first command that touches it, so an external edit made *during* that command can be missed.
 - Output isn't truncated yet (R-RS-2), and `processes` and `network` effects are always empty.
 - FIFOs, sockets and device files created inside a transaction are ignored. Hard links aren't preserved.
+- `rewind run` refuses project paths containing `,` `:` or `\`, because they can't be passed safely in overlayfs mount options (RED-148).
+- Nothing locks a transaction: concurrent `rewind run`s, or background processes a command leaves running, can write to the same overlay while you `diff` or `commit` (RED-240).
