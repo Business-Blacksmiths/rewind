@@ -53,10 +53,13 @@ impl Txn {
     pub fn open(root: &Path) -> io::Result<Txn> {
         let root = root.canonicalize()?;
         let home = match std::env::var_os("REWIND_HOME") {
-            Some(h) => std::path::absolute(h)?,
+            Some(h) => PathBuf::from(h),
             None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
                 .join(".rewind"),
         };
+        // Canonical, so `run` can tell allow rules that cover it even when HOME is behind a symlink.
+        fs::create_dir_all(&home)?;
+        let home = home.canonicalize()?;
         let key = root.to_string_lossy().replace('%', "%25").replace('/', "%2F");
         Ok(Txn { dir: home.join("txn").join(key), root })
     }
@@ -72,8 +75,12 @@ impl Txn {
         let allow_write = allow_write
             .iter()
             .map(|p| {
-                p.canonicalize()
-                    .map_err(|e| io::Error::new(e.kind(), format!("can't allow writes to {}: {e}", p.display())))
+                let err = |why: String| io::Error::other(format!("can't allow writes to {}: {why}", p.display()));
+                let c = p.canonicalize().map_err(|e| err(e.to_string()))?;
+                if self.dir.starts_with(&c) || c.starts_with(&self.dir) {
+                    return Err(err(format!("the transaction keeps its own state in {}", self.dir.display())));
+                }
+                Ok(c)
             })
             .collect::<io::Result<Vec<_>>>()?;
         let ruleset = if landlock { Some(write_ruleset(&allow_write)?) } else { None };
@@ -136,6 +143,7 @@ impl Txn {
         Ok(json!({
             "id": format!("cmd_{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()),
             "command": command,
+            "landlock": landlock,
             "exit_code": status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
             "duration_ms": duration_ms,
             "stdout": stream(&out.stdout),
@@ -227,12 +235,12 @@ impl Txn {
         Ok(())
     }
 
-    /// Fingerprint `p` and everything under it, except the transaction's own root and state.
-    /// Directories only by inode and mode: their size and times change with their children's.
+    /// Fingerprint `p` and everything under it, except the project, which the overlay hides from the
+    /// command. Directories only by inode and mode: their size and times change with their children's.
     // ponytail: walks every allowed tree before and after each command, and blames the command for
     // anything else writing there meanwhile; capture writes as they happen (fanotify, PRD §9) if that hurts.
     fn fingerprint_tree(&self, p: &Path, out: &mut BTreeMap<PathBuf, [i64; 5]>) {
-        if p.starts_with(&self.root) || p.starts_with(&self.dir) {
+        if p.starts_with(&self.root) {
             return;
         }
         let Some(mut f) = fingerprint(p) else { return };

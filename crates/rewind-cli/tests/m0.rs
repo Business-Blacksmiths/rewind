@@ -11,15 +11,23 @@ use std::process::{Command, Output};
 /// The tree as seen from inside the sandbox: every entry's type, mode and symlink target, plus file hashes.
 const VIEW: &str = "find . -printf '%p %y %m %l\\n' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort";
 
+const REWIND: &str = env!("CARGO_BIN_EXE_rewind");
+
 struct Env {
     project: PathBuf,
+    /// `REWIND_HOME`.
+    state: PathBuf,
+    /// `HOME`, apart from `REWIND_HOME` so that `--allow-write ~` is allowed.
     home: PathBuf,
 }
 
 fn setup(name: &str) -> Env {
     let base = std::env::temp_dir().join(format!("rewind-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    let (project, home) = (base.join("project"), base.join("home"));
+    fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let (project, state, home) = (base.join("project"), base.join("state"), base.join("home"));
+    fs::create_dir(&home).unwrap();
     fs::create_dir_all(project.join("src/nested")).unwrap();
     fs::create_dir_all(project.join("assets")).unwrap();
     fs::write(project.join("README.md"), "hello\n").unwrap();
@@ -29,22 +37,27 @@ fn setup(name: &str) -> Env {
     fs::write(project.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
     fs::set_permissions(project.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     symlink("README.md", project.join("link")).unwrap();
-    Env { project, home }
+    Env { project, state, home }
 }
 
 impl Env {
+    /// `program` in the project, with this env's `REWIND_HOME` and `HOME`.
+    fn command(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.current_dir(&self.project).env("REWIND_HOME", &self.state).env("HOME", &self.home);
+        c
+    }
+
     fn rewind(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_rewind"))
-            .args(args)
-            .current_dir(&self.project)
-            .env("REWIND_HOME", &self.home)
-            .env("HOME", &self.home)
-            .output()
-            .unwrap()
+        self.command(REWIND).args(args).output().unwrap()
     }
 
     fn run(&self, cmd: &str) -> Value {
-        let out = self.rewind(&["run", "--", cmd]);
+        self.run_with(&[], cmd)
+    }
+
+    fn run_with(&self, flags: &[&str], cmd: &str) -> Value {
+        let out = self.rewind(&[&["run"], flags, &["--", cmd]].concat());
         assert_ne!(out.status.code(), Some(125), "{}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     }
@@ -136,7 +149,7 @@ fn commit_applies_creates_modifies_deletes() {
 
     let out = env.rewind(&["commit"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-    assert_eq!(fs::read_dir(env.home.join("txn")).unwrap().count(), 0, "commit discards the transaction");
+    assert_eq!(fs::read_dir(env.state.join("txn")).unwrap().count(), 0, "commit discards the transaction");
 
     let snap = snapshot(&env.project);
     assert_eq!(snap["README.md"].1, b"changed\n");
@@ -174,19 +187,16 @@ fn commit_refuses_when_real_tree_changed_underneath() {
 #[test]
 fn writes_outside_the_project_are_denied_unless_allowed() {
     let env = setup("outside");
-    fs::create_dir_all(&env.home).unwrap();
-    let home = env.home.canonicalize().unwrap();
-    let outside = home.join("outside");
+    let outside = env.home.join("outside");
 
     let r = env.run("echo x > ~/outside");
     assert_ne!(r["exit_code"], 0, "{r}");
     assert!(r["stderr"]["text"].as_str().unwrap().contains("Permission denied"), "{r}");
     assert!(!outside.exists());
+    assert_eq!(r["landlock"], true);
     assert_eq!(r["effects"]["irreversible"], json!([]));
 
-    // Allowing ~ also covers the transaction's own state in ~/txn, which must not show up as effects.
-    let out = env.rewind(&["run", "--allow-write", home.to_str().unwrap(), "--", "echo x > ~/outside"]);
-    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = env.run_with(&["--allow-write", env.home.to_str().unwrap()], "echo x > ~/outside");
     assert_eq!(r["exit_code"], 0, "{r}");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "x\n");
     assert_eq!(r["effects"]["irreversible"], json!([{"path": outside, "op": "create"}]));
@@ -194,6 +204,30 @@ fn writes_outside_the_project_are_denied_unless_allowed() {
 
     let out = env.rewind(&["run", "--no-landlock", "--", "echo x > ~/unconfined"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("WARNING"));
-    assert!(home.join("unconfined").exists());
+    assert!(env.home.join("unconfined").exists());
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["landlock"], false, "the result says the command ran unconfined");
     env.rewind(&["rollback"]);
+}
+
+#[test]
+fn allow_write_refuses_the_transactions_own_state() {
+    let env = setup("state");
+    fs::create_dir_all(env.state.join("txn")).unwrap();
+    let link = env.state.with_file_name("state-link");
+    symlink(&env.state, &link).unwrap();
+    for (rewind_home, allow) in [
+        (None, env.home.clone()),                  // ~ holds the default state dir, ~/.rewind
+        (Some(&link), env.state.clone()),          // the state dir, reached through a symlink
+        (Some(&env.state), env.state.join("txn")), // inside it
+    ] {
+        let mut cmd = env.command(REWIND);
+        match rewind_home {
+            Some(h) => cmd.env("REWIND_HOME", h),
+            None => cmd.env_remove("REWIND_HOME"),
+        };
+        let out = cmd.args(["run", "--allow-write", allow.to_str().unwrap(), "--", "true"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(125), "{allow:?} with REWIND_HOME={rewind_home:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("own state"), "{out:?}");
+    }
 }
