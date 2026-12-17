@@ -17,7 +17,8 @@ and mounts **overlayfs** over the current directory (lower = your real tree, upp
 else (R-TX-7), including `~` and `/tmp`; `/dev/null` stays writable. The command also runs in a
 session of its own with no terminal, gets no file descriptors from its caller beyond stdin, stdout
 and stderr, and from Linux 6.12 can't signal processes outside or reach them through abstract Unix
-sockets. Some writes outside the project still get through: see [M0 limitations](#m0-limitations).
+sockets. Ctrl-C, SIGTERM or SIGHUP to rewind kills the command's whole process group. Some writes
+outside the project still get through: see [M0 limitations](#m0-limitations).
 
 `--allow-write <path>` (repeatable) lets the command write beneath `path`. Outside the project, those
 writes go straight to the real filesystem, so they can't be rolled back, and the result lists them in
@@ -87,3 +88,4 @@ If the kernel has no Landlock, or is older than 6.2 (its Landlock can't deny `tr
 - FIFOs, sockets and device files created inside a transaction are ignored. Hard links aren't preserved.
 - `rewind run` refuses project paths containing `,` `:` or `\`, because they can't be passed safely in overlayfs mount options (RED-148).
 - Nothing locks a transaction: concurrent `rewind run`s, or background processes a command leaves running, can write to the same overlay while you `diff` or `commit` (RED-240).
+- Interrupting rewind kills the command's process group, but a descendant that starts its own group or session (`setsid`, a daemon) keeps running, and its writes aren't reported (RED-240).

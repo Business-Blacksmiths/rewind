@@ -7,8 +7,11 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
 
 /// The tree as seen from inside the sandbox: every entry's type, mode and symlink target, plus file hashes.
 const VIEW: &str = "find . -printf '%p %y %m %l\\n' | LC_ALL=C sort && find . -type f -exec sha256sum {} + | LC_ALL=C sort";
@@ -281,6 +284,33 @@ fn malformed_run_flags_are_usage_errors() {
         assert_eq!(env.rewind(args).status.code(), Some(0), "{args:?}");
     }
     assert!(!env.state.exists(), "only `run` creates REWIND_HOME");
+}
+
+#[test]
+fn interrupting_rewind_kills_the_command_and_its_descendants() {
+    let env = setup("interrupt");
+    let started = env.home.join("started");
+    let mut rewind = env
+        .command(REWIND)
+        .args(["run", "--allow-write", env.home.to_str().unwrap(), "--"])
+        .arg("(touch ~/started; sleep 1; echo survived > ~/after-kill; echo late > late.txt); true")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if started.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    assert!(started.exists(), "the subshell started");
+    unsafe { libc::kill(rewind.id() as i32, libc::SIGINT) };
+    assert_eq!(rewind.wait().unwrap().signal(), Some(libc::SIGINT), "rewind dies of the signal");
+
+    sleep(Duration::from_millis(1500));
+    assert!(!env.home.join("after-kill").exists(), "the subshell died with rewind");
+    let diff = String::from_utf8(env.rewind(&["diff"]).stdout).unwrap();
+    assert!(!diff.contains("late.txt"), "nothing wrote to the overlay after rewind died:\n{diff}");
 }
 
 /// The kernel's Landlock ABI. Some checks need a newer one than rewind requires.

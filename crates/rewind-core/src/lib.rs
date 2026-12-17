@@ -16,8 +16,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,10 +102,23 @@ impl Txn {
             m
         };
         let outside_before = outside();
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // Leave a signal ignored if it was, as under nohup.
+            if unsafe { libc::signal(sig, kill_sandbox as *const () as libc::sighandler_t) } == libc::SIG_IGN {
+                unsafe { libc::signal(sig, libc::SIG_IGN) };
+            }
+        }
         let start = Instant::now();
-        let out = sandbox(&self.root, &upper, &work, command, ruleset)?.output().map_err(|e| {
-            io::Error::new(e.kind(), format!("sandbox setup failed: {e} (needs unprivileged user namespaces + overlayfs)"))
-        })?;
+        let child = sandbox(&self.root, &upper, &work, command, ruleset)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("sandbox setup failed: {e} (needs unprivileged user namespaces + overlayfs)"))
+            })?;
+        SANDBOX.store(child.id() as i32, Ordering::SeqCst);
+        let out = child.wait_with_output()?;
         let duration_ms = start.elapsed().as_millis() as u64;
         let after = self.changes()?;
         self.record_base(&after)?;
@@ -486,6 +500,23 @@ fn write_ruleset(allow_write: &[PathBuf]) -> io::Result<OwnedFd> {
     Ok(ruleset)
 }
 
+/// The running sandbox's pid. It leads its own session, so it's also its process group's id.
+static SANDBOX: AtomicI32 = AtomicI32::new(0);
+
+/// SIGINT, SIGTERM or SIGHUP to rewind: kill the sandbox's whole process group, which Ctrl-C doesn't
+/// reach since it has a session of its own, then die of the same signal. A descendant that starts its
+/// own process group escapes (RED-240).
+extern "C" fn kill_sandbox(sig: libc::c_int) {
+    let pid = SANDBOX.load(Ordering::SeqCst);
+    unsafe {
+        if pid > 0 {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
 /// `bash -c command` in a new user+mount namespace and session where `root` is overlaid with
 /// `upper`, confined by the `landlock` ruleset from [`write_ruleset`] if given.
 fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str, landlock: Option<OwnedFd>) -> io::Result<Command> {
@@ -499,6 +530,7 @@ fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str, landlock: Opti
     let target = CString::new(paths[0])?;
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let (uid_map, gid_map) = (format!("{uid} {uid} 1"), format!("{gid} {gid} 1"));
+    let rewind = unsafe { libc::getpid() };
 
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-c").arg(command).current_dir(root);
@@ -528,8 +560,14 @@ fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str, landlock: Opti
                 cvt(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, z, z, z))?;
                 cvt(libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) as _)?;
             }
-            // Ctrl-C in the caller's terminal no longer reaches the command, so it dies with rewind instead.
-            cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, z, z, z))
+            // Die with rewind even when it can't run `kill_sandbox` (SIGKILL). The death signal fires when the
+            // forking thread exits, which is safe because Txn::run forks and waits on the same thread.
+            cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, z, z, z))?;
+            // Rewind may have died before the prctl.
+            if libc::getppid() != rewind {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
         });
     }
     Ok(cmd)
