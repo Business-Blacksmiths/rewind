@@ -1,17 +1,19 @@
 //! Rewind M0: run a command with `/bin/bash` in an unprivileged user+mount
 //! namespace, with an overlayfs over the project root, then diff, commit or
-//! roll back the upper layer (PRD R-TX-1..4, R-RS-1).
+//! roll back the upper layer (PRD R-TX-1..4, R-RS-1). Landlock denies writes
+//! outside the root (R-TX-7, R-PO-4).
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("rewind M0 is Linux-only; on macOS use `just test` / `just dev` (Docker).");
 
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, Metadata};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,7 +66,17 @@ impl Txn {
     }
 
     /// Run `command` via `bash -c` inside the transaction. Returns a `rewind.result/v1` value.
-    pub fn run(&self, command: &str) -> io::Result<Value> {
+    /// Landlock denies writes outside the root, except beneath `allow_write`, where they hit the
+    /// real filesystem and are reported as `irreversible`. `landlock: false` allows writes anywhere.
+    pub fn run(&self, command: &str, allow_write: &[PathBuf], landlock: bool) -> io::Result<Value> {
+        let allow_write = allow_write
+            .iter()
+            .map(|p| {
+                p.canonicalize()
+                    .map_err(|e| io::Error::new(e.kind(), format!("can't allow writes to {}: {e}", p.display())))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let ruleset = if landlock { Some(write_ruleset(&allow_write)?) } else { None };
         let (upper, work) = (self.upper(), self.dir.join("work"));
         if !upper.exists() {
             fs::create_dir_all(&upper)?;
@@ -74,13 +86,35 @@ impl Txn {
         fs::create_dir_all(&work)?;
         // ponytail: rescans the whole upper layer twice per command; track incrementally for the PRD §8 overhead targets.
         let before: HashSet<Change> = self.changes()?.into_iter().collect();
+        let outside = || {
+            let mut m = BTreeMap::new();
+            allow_write.iter().for_each(|p| self.fingerprint_tree(p, &mut m));
+            m
+        };
+        let outside_before = outside();
         let start = Instant::now();
-        let out = sandbox(&self.root, &upper, &work, command)?.output().map_err(|e| {
+        let out = sandbox(&self.root, &upper, &work, command, ruleset)?.output().map_err(|e| {
             io::Error::new(e.kind(), format!("sandbox setup failed: {e} (needs unprivileged user namespaces + overlayfs)"))
         })?;
         let duration_ms = start.elapsed().as_millis() as u64;
         let after = self.changes()?;
         self.record_base(&after)?;
+        let outside_after = outside();
+        let irreversible: Vec<Value> = outside_before
+            .keys()
+            .chain(outside_after.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|p| {
+                let op = match (outside_before.get(p), outside_after.get(p)) {
+                    (None, _) => "create",
+                    (_, None) => "delete",
+                    (b, a) if b != a => "modify",
+                    _ => return None,
+                };
+                Some(json!({"path": p.to_string_lossy(), "op": op}))
+            })
+            .collect();
 
         let files: Vec<Value> = after
             .iter()
@@ -106,7 +140,7 @@ impl Txn {
             "duration_ms": duration_ms,
             "stdout": stream(&out.stdout),
             "stderr": stream(&out.stderr),
-            "effects": {"files": files, "processes": [], "network": [], "irreversible": []},
+            "effects": {"files": files, "processes": [], "network": [], "irreversible": irreversible},
         }))
     }
 
@@ -191,6 +225,24 @@ impl Txn {
         }
         out.push(Change { path: p, op: Op::Delete, stamp });
         Ok(())
+    }
+
+    /// Fingerprint `p` and everything under it, except the transaction's own root and state.
+    /// Directories only by inode and mode: their size and times change with their children's.
+    // ponytail: walks every allowed tree before and after each command, and blames the command for
+    // anything else writing there meanwhile; capture writes as they happen (fanotify, PRD §9) if that hurts.
+    fn fingerprint_tree(&self, p: &Path, out: &mut BTreeMap<PathBuf, [i64; 5]>) {
+        if p.starts_with(&self.root) || p.starts_with(&self.dir) {
+            return;
+        }
+        let Some(mut f) = fingerprint(p) else { return };
+        if f[4] as u32 & libc::S_IFMT == libc::S_IFDIR {
+            f = [f[0], 0, 0, 0, f[4]];
+            for e in fs::read_dir(p).into_iter().flatten().flatten() {
+                self.fingerprint_tree(&e.path(), out);
+            }
+        }
+        out.insert(p.to_owned(), f);
     }
 
     fn base_path(&self) -> PathBuf {
@@ -354,8 +406,68 @@ fn is_opaque(dir: &Path) -> bool {
     n == 1 && v[0] == b'y'
 }
 
-/// `bash -c command` in a new user+mount namespace where `root` is overlaid with `upper`.
-fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str) -> io::Result<Command> {
+// Landlock filesystem access rights (linux/landlock.h).
+const LL_WRITE_FILE: u64 = 1 << 1;
+const LL_REFER: u64 = 1 << 13; // ABI 2
+const LL_TRUNCATE: u64 = 1 << 14; // ABI 3
+
+/// `struct landlock_path_beneath_attr`.
+#[repr(C, packed)]
+struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: RawFd,
+}
+
+/// Allow `access` beneath the file or directory `parent_fd`. Only syscalls, so it's safe in `pre_exec`.
+fn add_rule(ruleset: RawFd, access: u64, parent_fd: RawFd) -> io::Result<()> {
+    let attr = PathBeneath { allowed_access: access, parent_fd };
+    const LANDLOCK_RULE_PATH_BENEATH: libc::c_int = 1;
+    cvt(unsafe { libc::syscall(libc::SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) } as _)
+}
+
+/// A Landlock ruleset that handles every write right and allows writes to `/dev/null` and beneath
+/// each of `allow_write`. Returns it with the rights to grant on the overlaid root, which only the
+/// sandbox can open. Reads and exec aren't handled: no policy restricts them yet (RED-72).
+fn write_ruleset(allow_write: &[PathBuf]) -> io::Result<(OwnedFd, u64)> {
+    let unavailable = || {
+        io::Error::other(format!(
+            "Landlock is unavailable ({}), so writes outside the project can't be denied. It needs Linux 5.13+ \
+             with Landlock enabled. Pass --no-landlock to run without it, unprotected",
+            io::Error::last_os_error()
+        ))
+    };
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    let abi = unsafe {
+        libc::syscall(libc::SYS_landlock_create_ruleset, ptr::null::<u64>(), 0, LANDLOCK_CREATE_RULESET_VERSION)
+    };
+    if abi < 1 {
+        return Err(unavailable());
+    }
+    // WRITE_FILE, REMOVE_DIR, REMOVE_FILE and MAKE_* are ABI 1.
+    let handled = 0x1ff2 | if abi >= 2 { LL_REFER } else { 0 } | if abi >= 3 { LL_TRUNCATE } else { 0 };
+    let fd = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &handled, size_of::<u64>(), 0) };
+    if fd < 0 {
+        return Err(unavailable());
+    }
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+    for p in [Path::new("/dev/null")].into_iter().chain(allow_write.iter().map(PathBuf::as_path)) {
+        let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(p)?;
+        // A file only takes file rights.
+        let access = if f.metadata()?.is_dir() { handled } else { handled & (LL_WRITE_FILE | LL_TRUNCATE) };
+        add_rule(ruleset.as_raw_fd(), access, f.as_raw_fd())?;
+    }
+    Ok((ruleset, handled))
+}
+
+/// `bash -c command` in a new user+mount namespace where `root` is overlaid with `upper`, confined
+/// by `landlock` (a ruleset from [`write_ruleset`] and the rights to grant on the root) if given.
+fn sandbox(
+    root: &Path,
+    upper: &Path,
+    work: &Path,
+    command: &str,
+    landlock: Option<(OwnedFd, u64)>,
+) -> io::Result<Command> {
     let paths = [root, upper, work].map(|p| p.as_os_str().as_bytes());
     if paths.iter().any(|p| p.iter().any(|b| b",:\\".contains(b))) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "paths containing ',', ':' or '\\' are not supported"));
@@ -379,7 +491,19 @@ fn sandbox(root: &Path, upper: &Path, work: &Path, command: &str) -> io::Result<
             cvt(libc::mount(ptr::null(), c"/".as_ptr(), ptr::null(), libc::MS_REC | libc::MS_PRIVATE, ptr::null()))?;
             cvt(libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), 0, opts.as_ptr().cast()))?;
             // Re-enter the cwd so it resolves to the overlay rather than the directory beneath it.
-            cvt(libc::chdir(target.as_ptr()))
+            cvt(libc::chdir(target.as_ptr()))?;
+            if let Some((ruleset, access)) = &landlock {
+                // Rules on the real tree don't carry over to the overlay, so allow the overlay itself.
+                let fd = libc::open(target.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                cvt(fd)?;
+                let added = add_rule(ruleset.as_raw_fd(), *access, fd);
+                libc::close(fd);
+                added?;
+                let z: libc::c_ulong = 0;
+                cvt(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, z, z, z))?;
+                cvt(libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0) as _)?;
+            }
+            Ok(())
         });
     }
     Ok(cmd)

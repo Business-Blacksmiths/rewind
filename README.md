@@ -13,9 +13,14 @@ isolation, MCP and macOS are not implemented yet.
 and mounts **overlayfs** over the current directory (lower = your real tree, upper =
 `~/.rewind/txn/<dir>/upper`). The real tree is untouched until `rewind commit`.
 
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html) denies writes anywhere else
+(R-TX-7), including `~` and `/tmp`; only `/dev/null` stays writable. `--allow-write <path>`
+(repeatable) lets the command write beneath `path`. Those writes go straight to the real filesystem,
+so they can't be rolled back, and the result lists them in `effects.irreversible`.
+
 | Command | Does |
 |---|---|
-| `rewind run -- <cmd…>` | Runs inside the transaction and prints a `rewind.result/v1` JSON result. Exits with the command's exit code |
+| `rewind run [--allow-write <path>]… -- <cmd…>` | Runs inside the transaction and prints a `rewind.result/v1` JSON result. Exits with the command's exit code |
 | `rewind diff` | Lists `A`/`M`/`D` changes, mode changes and symlinks, with unified diffs for text files |
 | `rewind commit` | Applies the changes, writing each file to a temp file and renaming it into place. If the real tree changed under a touched path, it reports conflicts and applies nothing (exit 1) |
 | `rewind rollback` | Discards the transaction |
@@ -58,11 +63,15 @@ just test   # integration tests (rollback restores byte-for-byte, commit, confli
 just dev    # Linux shell with `rewind` on PATH; try the demo in /tmp
 ```
 
-On a Linux host you can also run `cargo test` directly. This needs kernel ≥ 5.11 and unprivileged user namespaces. On Ubuntu 23.10+, AppArmor blocks those unless you set `kernel.apparmor_restrict_unprivileged_userns=0`.
+On a Linux host you can also run `cargo test` directly. This needs unprivileged user namespaces and kernel ≥ 5.13 with Landlock enabled (`cat /sys/kernel/security/lsm` lists `landlock`). On Ubuntu 23.10+, AppArmor blocks unprivileged user namespaces unless you set `kernel.apparmor_restrict_unprivileged_userns=0`.
+
+If the kernel has no Landlock, `rewind run` refuses to start. `rewind run --no-landlock` runs anyway and prints a warning: nothing then stops writes outside the project, and they can't be rolled back.
 
 ## M0 limitations
 
-- Only writes **under the current directory** are transactional. Writes elsewhere (`~`, `/tmp`) hit the real filesystem, because there's no policy or confinement yet (R-TX-7, R-PO-*).
+- There's no policy file yet (RED-72, RED-194), so allow rules are `--allow-write` flags, and reads and exec aren't restricted.
+- `effects.irreversible` comes from walking each `--allow-write` tree before and after the command, which is slow for big trees, and it blames the command for anything else that writes there meanwhile.
+- Older kernels have weaker Landlock: before 6.2, `truncate(2)` outside the project isn't denied, and before 5.19, moving or hard-linking a file into another directory fails with `EXDEV`, even inside the project.
 - Commit is atomic per file, not per transaction. A crash part-way through leaves a partial apply, because there's no journal yet.
 - Conflict detection fingerprints a path after the first command that touches it, so an external edit made *during* that command can be missed.
 - Output isn't truncated yet (R-RS-2), and `processes` and `network` effects are always empty.

@@ -38,6 +38,7 @@ impl Env {
             .args(args)
             .current_dir(&self.project)
             .env("REWIND_HOME", &self.home)
+            .env("HOME", &self.home)
             .output()
             .unwrap()
     }
@@ -167,5 +168,32 @@ fn commit_refuses_when_real_tree_changed_underneath() {
     assert_eq!(fs::read_to_string(env.project.join("README.md")).unwrap(), "human edit\n", "not overwritten");
     assert_eq!(fs::read_to_string(env.project.join("src/main.rs")).unwrap(), "fn main() {}\n", "nothing applied");
     assert!(env.project.join("assets/logo.bin").exists());
+    env.rewind(&["rollback"]);
+}
+
+#[test]
+fn writes_outside_the_project_are_denied_unless_allowed() {
+    let env = setup("outside");
+    fs::create_dir_all(&env.home).unwrap();
+    let home = env.home.canonicalize().unwrap();
+    let outside = home.join("outside");
+
+    let r = env.run("echo x > ~/outside");
+    assert_ne!(r["exit_code"], 0, "{r}");
+    assert!(r["stderr"]["text"].as_str().unwrap().contains("Permission denied"), "{r}");
+    assert!(!outside.exists());
+    assert_eq!(r["effects"]["irreversible"], json!([]));
+
+    // Allowing ~ also covers the transaction's own state in ~/txn, which must not show up as effects.
+    let out = env.rewind(&["run", "--allow-write", home.to_str().unwrap(), "--", "echo x > ~/outside"]);
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["exit_code"], 0, "{r}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "x\n");
+    assert_eq!(r["effects"]["irreversible"], json!([{"path": outside, "op": "create"}]));
+    assert_eq!(r["effects"]["files"], json!([]));
+
+    let out = env.rewind(&["run", "--no-landlock", "--", "echo x > ~/unconfined"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("WARNING"));
+    assert!(home.join("unconfined").exists());
     env.rewind(&["rollback"]);
 }
