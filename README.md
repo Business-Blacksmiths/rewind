@@ -12,6 +12,7 @@ isolation, MCP and macOS are not implemented yet.
 `rewind run -- <cmd>` forks `/bin/bash -c <cmd>` into a new unprivileged **user + mount namespace**
 and mounts **overlayfs** over the current directory (lower = your real tree, upper =
 `~/.rewind/txn/<dir>/upper`). The real tree is untouched until `rewind commit`.
+Git commits made inside a transaction stay in it until `rewind commit`, and `rewind rollback` undoes them.
 
 | Command | Does |
 |---|---|

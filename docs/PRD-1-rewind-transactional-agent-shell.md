@@ -203,7 +203,7 @@ The interface stays the same: anything that runs in bash runs in Rewind. What ch
 
 1. Is the primary distribution channel MCP, or SDK embedding inside harnesses? (RED-205)
 2. ~~Should commit be per file, or support hunk-level partial commits in v1?~~ **Decided:** per file for v1, as R-TX-3 and the M0 code already do (RED-206).
-3. How should Rewind handle `git` inside a transaction (commits in the overlay vs. the real repo)? (RED-207)
+3. ~~How should Rewind handle `git` inside a transaction (commits in the overlay vs. the real repo)?~~ **Decided:** in the overlay. A `git commit` made inside a transaction stays in the overlay's `.git` until `rewind commit`, and `rewind rollback` undoes it, as the M0 code already does (RED-207).
 4. ~~Remote-runner product: in scope for 1.0 or later?~~ **Decided:** out of scope for 1.0; it comes after 1.0 (RED-208).
 5. ~~License: GPL-3.0 (the original `LICENSE` file) or Apache-2.0 (§12)?~~ **Decided:** Apache-2.0, as §12 says. `LICENSE` and `Cargo.toml` match (RED-249).
 
