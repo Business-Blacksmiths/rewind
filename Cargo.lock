@@ -42,6 +42,7 @@ dependencies = [
 name = "rewind-cli"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "rewind-core",
  "serde_json",
 ]
